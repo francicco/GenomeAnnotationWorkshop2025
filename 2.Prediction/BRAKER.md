@@ -37,17 +37,81 @@ We provide the following paths and resource values. Use absolute paths without s
 
 For the supported container route, the example targets **BRAKER4 v0.8.0-beta** on x86-64 Linux. The instructor can use the tagged Pixi environment, load Apptainer or Singularity and set `BR4_CONTAINER_CACHE` to the prepared image cache. Verify image and lineage access from a compute node before class. On a site such as BluePebble where containers are unavailable, use the instructor-prepared native checkout and environment described in step 3. [Installation and offline datasets](https://github.com/Gaius-Augustus/BRAKER4/blob/v0.8.0-beta/README.md#installation)
 
-## 2. Check the inputs and create the run directory
+## 2. Set up your BRAKER4 run
 
-The BAM comes from STAR with `--outSAMstrandField intronMotif`, which supplies splice-strand tags for the RNA evidence. Use the strand-tagged coordinate-sorted BAM from the mapping lesson. This example uses the merged BAM.
+### 2a. Find the input files
 
-Run the following block in Bash. It checks the inputs and writes `samples.csv` (the evidence) and `config.ini` (the run settings) in a new directory.
+Start in the species directory where you ran the mapping exercise. Save the paths you will use in the next steps.
 
 ```bash
 WORKSHOPDIR=$PWD
 BR4SAMPLE=${SPECIES}_${CHRNAME}_braker4
 BR4RUN=$WORKSHOPDIR/BRAKER4.$SPECIES.$CHRNAME
 RNABAM=$WORKSHOPDIR/$SPECIES.RNA.$CHRNAME.Aligned.sortedByCoord.out.bam
+
+ls -lh "$CHR" "$MASKEDCHR" "$BRAKER_PROTEINS" "$RNABAM"
+samtools quickcheck -v "$RNABAM"
+```
+
+Check that `ls` lists all four inputs. A successful BAM quick check prints nothing. Use the merged BAM from the mapping lesson. STAR's `--outSAMstrandField intronMotif` option adds the `XS` splice-strand tags for this exercise.
+
+### 2b. Write `samples.csv`
+
+Create a fresh run directory. If it already exists, choose a new name for `BR4RUN` before continuing.
+
+```bash
+mkdir "$BR4RUN" && cd "$BR4RUN"
+```
+
+Copy the two-line table below. The first line names the columns. The second line supplies the paths for your sample. The consecutive commas leave the unused evidence fields empty.
+
+```bash
+cat > samples.csv <<EOF
+sample_name,genome,genome_masked,protein_fasta,bam_files,fastq_r1,fastq_r2,sra_ids,varus_genus,varus_species,isoseq_bam,isoseq_fastq,busco_lineage,reference_gtf
+$BR4SAMPLE,$CHR,$MASKEDCHR,$BRAKER_PROTEINS,$RNABAM,,,,,,,,$BUSCODB,
+EOF
+
+cat samples.csv
+```
+
+Find the `protein_fasta` and `bam_files` columns. Supplying a file in both columns selects **ETP mode**, which uses RNA and protein evidence together.
+
+### 2c. Write `config.ini`
+
+Copy the workshop settings below. `busco_download_path` points to the lineage cache. The last two lines give BRAKER4 the CPU and memory settings supplied for this exercise. BUSCO will assess completeness, and `no_cleanup = 1` keeps the intermediate files for inspection. In the tagged release, `auto_mode_fallback = 0` keeps the exercise in ETP mode if training fails. [Configuration template](https://github.com/Gaius-Augustus/BRAKER4/blob/v0.8.0-beta/config.ini.example)
+
+```bash
+cat > config.ini <<EOF
+[paths]
+samples_file = samples.csv
+augustus_config_path = augustus_config
+busco_download_path = $BR4_BUSCO_CACHE
+
+[PARAMS]
+auto_mode_fallback = 0
+use_compleasm_hints = 0
+run_best_by_compleasm = 0
+skip_busco = 0
+run_ncrna = 0
+run_omark = 0
+no_cleanup = 1
+
+[fantasia]
+enable = 0
+
+[SLURM_ARGS]
+cpus_per_task = $THREADS
+mem_of_node = $BR4_MEM_MB
+EOF
+```
+
+<details>
+<summary>Instructor preflight checks for the supplied data</summary>
+
+Run these checks before class, from the species directory with the same variables as step 2a. They check the lineage cache, BAM sort order, sequence IDs and lengths, soft-masking, splice-strand tags, and protein FASTA format.
+
+```bash
+RNABAM=$PWD/$SPECIES.RNA.$CHRNAME.Aligned.sortedByCoord.out.bam
 
 (
   set -euo pipefail
@@ -101,53 +165,11 @@ RNABAM=$WORKSHOPDIR/$SPECIES.RNA.$CHRNAME.Aligned.sortedByCoord.out.bam
     END { if (!records || !bases) exit 1 }
   ' "$BRAKER_PROTEINS" ||
     { echo "Protein evidence must be a plain, nonempty amino-acid FASTA." >&2; exit 1; }
-
-  mkdir "$BR4RUN"
-  cd "$BR4RUN"
-  python3 - "$BR4SAMPLE" "$CHR" "$MASKEDCHR" "$BRAKER_PROTEINS" "$RNABAM" "$BUSCODB" <<'PY'
-import csv
-import sys
-
-sample, genome, masked, proteins, bam, lineage = sys.argv[1:]
-header = [
-    "sample_name", "genome", "genome_masked", "protein_fasta", "bam_files",
-    "fastq_r1", "fastq_r2", "sra_ids", "varus_genus", "varus_species",
-    "isoseq_bam", "isoseq_fastq", "busco_lineage", "reference_gtf",
-]
-with open("samples.csv", "w", newline="") as handle:
-    writer = csv.writer(handle)
-    writer.writerow(header)
-    writer.writerow([sample, genome, masked, proteins, bam,
-                     "", "", "", "", "", "", "", lineage, ""])
-PY
-
-  cat > config.ini <<INI
-[paths]
-samples_file = samples.csv
-augustus_config_path = augustus_config
-busco_download_path = $BR4_BUSCO_CACHE
-
-[PARAMS]
-auto_mode_fallback = 0
-use_compleasm_hints = 0
-run_best_by_compleasm = 0
-skip_busco = 0
-run_ncrna = 0
-run_omark = 0
-no_cleanup = 1
-
-[fantasia]
-enable = 0
-
-[SLURM_ARGS]
-cpus_per_task = $THREADS
-mem_of_node = $BR4_MEM_MB
-INI
-  cat samples.csv
 )
 ```
 
-Check that `protein_fasta` and `bam_files` both contain paths. `genome_masked` supplies repeat masking. This exercise uses BUSCO for evaluation and keeps intermediate files for troubleshooting. In the tagged release, `auto_mode_fallback = 0` keeps the exercise in ETP if training encounters a problem. [Configuration options](https://github.com/Gaius-Augustus/BRAKER4/blob/v0.8.0-beta/config.ini.example)
+</details>
+
 
 ## 3. Dry-run and submit to Slurm
 
