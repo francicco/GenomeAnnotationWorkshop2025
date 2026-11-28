@@ -7,7 +7,7 @@ In this step, you will leverage RNAseq data mapped in the previous step and prot
 But, don't worry I'll provide a pre-run analysis that you can explore and use for the next steps of the annotation pipeline.
 
 ## Beginning of the pipeline:
-This section will deal with the steps required to be able to run `BRAKER4`. In fact, you don\'t need to pre-mapping proteins, now `BRAKER4` execute `miniprot` fro us. You still have to download a set of proteins. There are verious strategies (see `BRAKER4` or `EviAnn` ReadMes), we going to keep in simple by simply download `Swiss prot DB`.
+This section will deal with the steps required to be able to run `BRAKER4`. In fact, you don\'t need to pre-mapping proteins, now `BRAKER4` execute `miniprot` fro us. You still have to download a set of proteins. There are verious strategies (see `BRAKER4` or `EviAnn` ReadMes), we going to keep in simple by simply download `Swiss prot DB.`
 
 If you haven't done it already you can download the fasta file:
 ```bash
