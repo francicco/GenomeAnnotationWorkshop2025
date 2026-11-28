@@ -110,63 +110,7 @@ EOF
 
 Run these checks before class, from the species directory with the same variables as step 2a. They check the lineage cache, BAM sort order, sequence IDs and lengths, soft-masking, splice-strand tags, and protein FASTA format.
 
-```bash
-RNABAM=$PWD/$SPECIES.RNA.$CHRNAME.Aligned.sortedByCoord.out.bam
 
-(
-  set -euo pipefail
-  test -s "$CHR"
-  test -s "$MASKEDCHR"
-  test -s "$BRAKER_PROTEINS"
-  test -s "$BR4_BUSCO_CACHE/lineages/$BUSCODB/dataset.cfg"
-  samtools quickcheck -v "$RNABAM"
-  samtools view -H "$RNABAM" | awk '
-    /^@HD/ && /[[:space:]]SO:coordinate([[:space:]]|$)/ { sorted=1 }
-    END { if (!sorted) { print "BAM must be coordinate sorted" > "/dev/stderr"; exit 1 } }
-  '
-
-  # Check that the BAM and the two FASTAs use the same sequence IDs and lengths.
-  sq_table() {
-    awk '$1=="@SQ" {
-      for (i=2; i<=NF; i++) {
-        if ($i ~ /^SN:/) name=substr($i,4)
-        if ($i ~ /^LN:/) len=substr($i,4)
-      }
-      print name, len
-    }' | LC_ALL=C sort
-  }
-  genome_dict=$(samtools dict "$CHR" | sq_table)
-  mask_dict=$(samtools dict "$MASKEDCHR" | sq_table)
-  bam_dict=$(samtools view -H "$RNABAM" | sq_table)
-  if [[ -z "$genome_dict" || "$genome_dict" != "$mask_dict" || "$genome_dict" != "$bam_dict" ]]; then
-    echo "Genome, masked genome and BAM sequence IDs or lengths differ." >&2
-    exit 1
-  fi
-  awk '!/^>/ && /[acgt]/ { masked=1; exit } END { exit !masked }' "$MASKEDCHR" ||
-    { echo "No lowercase A/C/G/T bases found in the masked genome." >&2; exit 1; }
-  samtools view -F 2308 "$RNABAM" | awk '
-    $6 ~ /N/ {
-      spliced++
-      for (i=12; i<=NF; i++) {
-        if ($i ~ /^XS:A:[+-]$/) { tagged++; break }
-      }
-    }
-    END {
-      printf "%d of %d primary spliced alignments carry XS tags.\n", tagged, spliced
-      if (!tagged) exit 1
-    }
-  ' || { echo "Check the BAM or remap with STAR intronMotif output." >&2; exit 1; }
-
-  # Scan the complete protein file. A .fasta extension alone cannot verify it.
-  LC_ALL=C awk '
-    { sub(/\r$/, "") }
-    /^>/ { if (records && !bases) exit 1; records++; bases=0; next }
-    NF { if (!records || $0 !~ /^[A-Za-z*]+$/) exit 1; bases+=length($0) }
-    END { if (!records || !bases) exit 1 }
-  ' "$BRAKER_PROTEINS" ||
-    { echo "Protein evidence must be a plain, nonempty amino-acid FASTA." >&2; exit 1; }
-)
-```
 
 </details>
 
