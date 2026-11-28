@@ -105,16 +105,6 @@ mem_of_node = $BR4_MEM_MB
 EOF
 ```
 
-<details>
-<summary>Instructor preflight checks for the supplied data</summary>
-
-Run these checks before class, from the species directory with the same variables as step 2a. They check the lineage cache, BAM sort order, sequence IDs and lengths, soft-masking, splice-strand tags, and protein FASTA format.
-
-
-
-</details>
-
-
 ## 3. Dry-run and submit to Slurm
 
 The same launcher previews the workflow and runs it inside one Slurm allocation. On a container host, load the site’s container module if needed and use `BRAKER4_EXECUTION=container` (the default). The example binds the workshop, code and lineage directories. Add the directories containing any inputs or caches outside those roots.
