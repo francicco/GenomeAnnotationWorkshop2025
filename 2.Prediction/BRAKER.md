@@ -6,8 +6,12 @@ But it can also used to obtain good gene prediction accuracy in the absence of p
 In this step, you will leverage RNAseq data mapped in the previous step and protein mapping here to execute (I should say simulate) a BRAKER analysis. The whole pipeline can be quite slow, depending on the amount of data and the size of the genome you want to annotate. Here you will try to execute a run but you won't be able to finish it.
 But, don't worry I'll provide a pre-run analysis that you can explore and use for the next steps of the annotation pipeline.
 
-## Beginning of the pipeline:
-This section will deal with the steps required to be able to run `BRAKER4`. In fact, you don\'t need to pre-mapping proteins, now `BRAKER4` execute `miniprot` fro us. You still have to download a set of proteins. There are verious strategies (see `BRAKER4` or `EviAnn` ReadMes), we going to keep in simple by simply download `Swiss prot DB.`
+## Beginning of the pipeline to predict protein-coding genes with `BRAKER4`:
+In this exercise we give BRAKER4 a genome, short-read/long-read RNA alignments and a protein FASTA. Providing both kinds of evidence selects **ETP mode**. GeneMark-ETP uses the evidence to predict genes and identify training models. AUGUSTUS trains on those models and predicts genes with evidence hints. `TSEBRA` combines and filters the two sets of predictions. `BRAKER4` runs these steps through `Snakemake` and prepares the annotation and quality reports. [Upstream BRAKER4 guide](https://github.com/Gaius-Augustus/BRAKER4/blob/v0.8.0-beta/README.md#running-braker4)
+
+## 1. Get the workshop inputs and software
+Start in the species directory created in the [mapping lesson](../1.Mapping/1.MappingStep.md), with the variables from [workshop setup](../0.VariableSetting.md). This exercise uses one chromosome. If you adapt it to a full genome, use a full-genome FASTA, its matching soft-masked FASTA and a full-genome BAM together. Keep that run in a separate directory.
+There are verious strategies (see `BRAKER4` or `EviAnn` ReadMes), we going to keep in simple by simply download `Swiss prot DB.`
 
 If you haven't done it already you can download the fasta file:
 ```bash
@@ -21,45 +25,252 @@ gunzip uniprot_sprot.fasta.gz
 ```
 Also, there is a version in `$DATADIR`.
 
+We provide the following paths and resource values. Use absolute paths without spaces.
 
-For example the parameter `-G` controls the expected size of the longest introns, you need to adjust accordingly to your genome. One way to check the results is to load the output on `IGV` and check in the different maps have too much overlap or not enough coding exons.
+| Variable | What to set |
+| --- | --- |
+| `BRAKER4DIR`, `BRAKER4_SNAKEMAKE` | BRAKER4 checkout and the path to its Snakemake executable |
+| `MASKEDCHR` | Soft-masked version of `$CHR`, with the same sequence IDs, lengths and bases apart from letter case |
+| `BRAKER_PROTEINS` | Plain amino-acid FASTA with multiple homologs per protein family. The OrthoDB plant partition is one option for Arabidopsis. Keep the target reference annotation for evaluation. |
+| `BR4_BUSCO_CACHE` | Shared cache containing `lineages/$BUSCODB/dataset.cfg` and the full lineage dataset for BUSCO and compleasm |
+| `THREADS`, `BR4_MEM_MB`, `BR4_TIME` | CPUs, memory in MB and Slurm wall time agreed for the workshop |
+
+For the supported container route, the example targets **BRAKER4 v0.8.0-beta** on x86-64 Linux. The instructor can use the tagged Pixi environment, load Apptainer or Singularity and set `BR4_CONTAINER_CACHE` to the prepared image cache. Verify image and lineage access from a compute node before class. On a site such as BluePebble where containers are unavailable, use the instructor-prepared native checkout and environment described in step 3. [Installation and offline datasets](https://github.com/Gaius-Augustus/BRAKER4/blob/v0.8.0-beta/README.md#installation)
+
+## 2. Check the inputs and create the run directory
+
+The BAM comes from STAR with `--outSAMstrandField intronMotif`, which supplies splice-strand tags for the RNA evidence. Use the strand-tagged coordinate-sorted BAM from the mapping lesson. This example uses the merged BAM.
+
+Run the following block in Bash. It checks the inputs and writes `samples.csv` (the evidence) and `config.ini` (the run settings) in a new directory.
+
 ```bash
-miniprot --aln --gff --trans -t $THREADS -G 50000 $CHR $SWISSPROTDB.fasta > $SPECIES.MiniProt.gff
+WORKSHOPDIR=$PWD
+BR4SAMPLE=${SPECIES}_${CHRNAME}_braker4
+BR4RUN=$WORKSHOPDIR/BRAKER4.$SPECIES.$CHRNAME
+RNABAM=$WORKSHOPDIR/$SPECIES.RNA.$CHRNAME.Aligned.sortedByCoord.out.bam
+
+(
+  set -euo pipefail
+  test -s "$CHR"
+  test -s "$MASKEDCHR"
+  test -s "$BRAKER_PROTEINS"
+  test -s "$BR4_BUSCO_CACHE/lineages/$BUSCODB/dataset.cfg"
+  samtools quickcheck -v "$RNABAM"
+  samtools view -H "$RNABAM" | awk '
+    /^@HD/ && /[[:space:]]SO:coordinate([[:space:]]|$)/ { sorted=1 }
+    END { if (!sorted) { print "BAM must be coordinate sorted" > "/dev/stderr"; exit 1 } }
+  '
+
+  # Check that the BAM and the two FASTAs use the same sequence IDs and lengths.
+  sq_table() {
+    awk '$1=="@SQ" {
+      for (i=2; i<=NF; i++) {
+        if ($i ~ /^SN:/) name=substr($i,4)
+        if ($i ~ /^LN:/) len=substr($i,4)
+      }
+      print name, len
+    }' | LC_ALL=C sort
+  }
+  genome_dict=$(samtools dict "$CHR" | sq_table)
+  mask_dict=$(samtools dict "$MASKEDCHR" | sq_table)
+  bam_dict=$(samtools view -H "$RNABAM" | sq_table)
+  if [[ -z "$genome_dict" || "$genome_dict" != "$mask_dict" || "$genome_dict" != "$bam_dict" ]]; then
+    echo "Genome, masked genome and BAM sequence IDs or lengths differ." >&2
+    exit 1
+  fi
+  awk '!/^>/ && /[acgt]/ { masked=1; exit } END { exit !masked }' "$MASKEDCHR" ||
+    { echo "No lowercase A/C/G/T bases found in the masked genome." >&2; exit 1; }
+  samtools view -F 2308 "$RNABAM" | awk '
+    $6 ~ /N/ {
+      spliced++
+      for (i=12; i<=NF; i++) {
+        if ($i ~ /^XS:A:[+-]$/) { tagged++; break }
+      }
+    }
+    END {
+      printf "%d of %d primary spliced alignments carry XS tags.\n", tagged, spliced
+      if (!tagged) exit 1
+    }
+  ' || { echo "Check the BAM or remap with STAR intronMotif output." >&2; exit 1; }
+
+  # Scan the complete protein file. A .fasta extension alone cannot verify it.
+  LC_ALL=C awk '
+    { sub(/\r$/, "") }
+    /^>/ { if (records && !bases) exit 1; records++; bases=0; next }
+    NF { if (!records || $0 !~ /^[A-Za-z*]+$/) exit 1; bases+=length($0) }
+    END { if (!records || !bases) exit 1 }
+  ' "$BRAKER_PROTEINS" ||
+    { echo "Protein evidence must be a plain, nonempty amino-acid FASTA." >&2; exit 1; }
+
+  mkdir "$BR4RUN"
+  cd "$BR4RUN"
+  python3 - "$BR4SAMPLE" "$CHR" "$MASKEDCHR" "$BRAKER_PROTEINS" "$RNABAM" "$BUSCODB" <<'PY'
+import csv
+import sys
+
+sample, genome, masked, proteins, bam, lineage = sys.argv[1:]
+header = [
+    "sample_name", "genome", "genome_masked", "protein_fasta", "bam_files",
+    "fastq_r1", "fastq_r2", "sra_ids", "varus_genus", "varus_species",
+    "isoseq_bam", "isoseq_fastq", "busco_lineage", "reference_gtf",
+]
+with open("samples.csv", "w", newline="") as handle:
+    writer = csv.writer(handle)
+    writer.writerow(header)
+    writer.writerow([sample, genome, masked, proteins, bam,
+                     "", "", "", "", "", "", "", lineage, ""])
+PY
+
+  cat > config.ini <<INI
+[paths]
+samples_file = samples.csv
+augustus_config_path = augustus_config
+busco_download_path = $BR4_BUSCO_CACHE
+
+[PARAMS]
+auto_mode_fallback = 0
+use_compleasm_hints = 0
+run_best_by_compleasm = 0
+skip_busco = 0
+run_ncrna = 0
+run_omark = 0
+no_cleanup = 1
+
+[fantasia]
+enable = 0
+
+[SLURM_ARGS]
+cpus_per_task = $THREADS
+mem_of_node = $BR4_MEM_MB
+INI
+  cat samples.csv
+)
 ```
 
-Once you are satisfied with your mapping you can start to convert the mapping into a `gff` format file and use it as input in `BRAKER`.
-The steps involve a fist conversion into a nucleotide fasta file, which is then remapped with `minimap2` to obrain a `SAM` file which is than converted into a `psl` and finallu into a `gff`
+Check that `protein_fasta` and `bam_files` both contain paths. `genome_masked` supplies repeat masking. This exercise uses BUSCO for evaluation and keeps intermediate files for troubleshooting. In the tagged release, `auto_mode_fallback = 0` keeps the exercise in ETP if training encounters a problem. [Configuration options](https://github.com/Gaius-Augustus/BRAKER4/blob/v0.8.0-beta/config.ini.example)
 
-To extract the nucleotides from a `miniprot` run you can use any tool/script you want. In this case I wrote a small python script `Miniprot2SplicedNucl.py` to do the job.
+## 3. Dry-run and submit to Slurm
+
+The same launcher previews the workflow and runs it inside one Slurm allocation. On a container host, load the site’s container module if needed and use `BRAKER4_EXECUTION=container` (the default). The example binds the workshop, code and lineage directories. Add the directories containing any inputs or caches outside those roots.
+
+On BluePebble, export `BRAKER4_EXECUTION=native` and `BRAKER4_NATIVE_SETUP=/absolute/path/to/native-setup.sh` first. Use the instructor’s adapted checkout for `BRAKER4DIR` and the native Snakemake executable for `BRAKER4_SNAKEMAKE`. The setup script must load the instructor’s native tool paths and dependencies in the batch shell. The commands below use the same CSV and configuration in either environment.
+
 ```bash
-Miniprot2SplicedNucl.py -g $SPECIES.MiniProt.gff > $SPECIES.MiniProt.nt.fasta
+export BRAKER4DIR BRAKER4_SNAKEMAKE THREADS
+export BR4_CONTAINER_CACHE
+export BR4_BINDS="${BR4_BINDS:-$WORKSHOPDIR,$DATADIR,$BRAKER4DIR,$BR4_BUSCO_CACHE}"
+cd "$BR4RUN"
+
+cat > run_braker4.sh <<'BASH'
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+    --dry-run) cores=$THREADS ;;
+    "") cores=${SLURM_CPUS_PER_TASK:?Submit this script with sbatch} ;;
+    *) echo "Usage: run_braker4.sh [--dry-run]" >&2; exit 2 ;;
+esac
+
+workflow_args=(--snakefile "$BRAKER4DIR/Snakefile" --cores "$cores"
+               --rerun-incomplete --printshellcmds --latency-wait 120)
+case "${BRAKER4_EXECUTION:-container}" in
+    container)
+        workflow_args+=(--use-singularity --singularity-prefix "$BR4_CONTAINER_CACHE"
+                       --singularity-args "--bind $BR4_BINDS")
+        ;;
+    native)
+        source "${BRAKER4_NATIVE_SETUP:?Set the instructor-provided native setup script}"
+        ;;
+    *) echo "Choose container or native for BRAKER4_EXECUTION." >&2; exit 2 ;;
+esac
+
+export BRAKER4_CONFIG="$PWD/config.ini"
+export AUGUSTUS_CONFIG_PATH="$PWD/augustus_config"
+
+exec "$BRAKER4_SNAKEMAKE" "${workflow_args[@]}" "$@"
+BASH
+
+bash run_braker4.sh --dry-run
 ```
 
-Now run `minimap2`:
+The dry run should list **Mode: ETP**, both evidence types and the `run_genemark_etp` rule. It checks the planned jobs and input paths. The instructor should complete a compute-node run on the teaching dataset and stage its results before class. When the preview looks correct, add your site's Slurm account or partition arguments if required and submit:
+
 ```bash
-minimap2 -t $THREADS -ax splice $CHR $SPECIES.MiniProt.nt.fasta > $SPECIES.MiniProt.nt.sam
+sbatch --nodes=1 --ntasks=1 --cpus-per-task="$THREADS" \
+    --mem="${BR4_MEM_MB}M" --time="$BR4_TIME" \
+    --job-name="$BR4SAMPLE" --output='slurm-%j.out' run_braker4.sh
 ```
 
-Convert the `sam` into a `psl`:
+If the job fails, open the failed rule’s own log under `logs/$BR4SAMPLE/`. For GeneMark-ETP, start with `genemark_etp/genemark_etp.log`. Resubmit from the same directory after fixing a software or resource problem. If you change the biological inputs, use a new run directory so GeneMark cannot reuse a cached copy of the old evidence. If training on one chromosome provides too few models, or the run takes longer than the class, continue with the instructor’s completed BRAKER4 results for that chromosome.
+
+<details>
+<summary>Instructor notes for native BluePebble runs</summary>
+
+The BluePebble trial used an adapted checkout of `6a5ee165` with native AUGUSTUS, GeneMark-ETP and TSEBRA paths. It reached coding predictions, then stopped in the gene support and UTR rules. Verify these steps before teaching with this setup. Both rules import `intervaltree`. Check the import with the same Python they use and inspect the individual rule logs to diagnose any remaining failure. [Gene support dependency](https://github.com/Gaius-Augustus/BRAKER4/blob/6a5ee16591a0a15872aa838d9dee68e54f614ee0/scripts/gene_support_summary.py#L27), [UTR dependency](https://github.com/Gaius-Augustus/BRAKER4/blob/6a5ee16591a0a15872aa838d9dee68e54f614ee0/scripts/stringtie2utr.py#L19)
+
+An instructor setup script for the prepared installation can use the paths below. Substitute the actual paths and load any site-specific modules in this script.
+
 ```bash
-sam2psl.py -i $SPECIES.MiniProt.nt.sam -s -o $SPECIES.MiniProt.psl
+BR4_ENV=/absolute/path/to/braker4-native
+BR4_GENEMARK=/absolute/path/to/GeneMark-ETP
+BR4_AUGUSTUS=/absolute/path/to/Augustus
+
+export GENEMARK_PATH="$BR4_GENEMARK/bin"
+export AUGUSTUS_BIN_PATH="$BR4_AUGUSTUS/bin"
+export AUGUSTUS_SCRIPTS_PATH="$BR4_AUGUSTUS/scripts"
+export PATH="$GENEMARK_PATH:$BR4_ENV/bin:$AUGUSTUS_BIN_PATH:$AUGUSTUS_SCRIPTS_PATH:$BR4_GENEMARK/tools:$PATH"
+export PERL5LIB="$BR4_ENV/lib/perl5${PERL5LIB:+:$PERL5LIB}"
+export PYTHONNOUSERSITE=1
+"$BR4_ENV/bin/python" -s -c 'from intervaltree import IntervalTree, Interval'
 ```
 
-Sort it:
+</details>
+
+## 4. Inspect the results and hand them to the next lesson
+
+Check the completion marker, the final GFF3, the protein FASTA and the BUSCO/compleasm summaries. Use a genome browser to inspect several predictions alongside the mapped reads. For BUSCO comparisons, use the same lineage release and comparable inputs. Genome and protein modes evaluate different inputs. [BRAKER4 outputs](https://github.com/Gaius-Augustus/BRAKER4/blob/v0.8.0-beta/README.md#output-of-braker4)
+
 ```bash
-cat $SPECIES.MiniProt.psl | sort -n -k 16,16 | sort -s -k 14,14 > $SPECIES.MiniProt.sorted.psl
+(
+  set -euo pipefail
+  BR4RESULTS=$BR4RUN/output/$BR4SAMPLE/results
+  test -f "$BR4RESULTS/.done"
+  test -s "$BR4RESULTS/braker.gff3.gz"
+  test -s "$BR4RESULTS/braker.aa.gz"
+  gzip -t "$BR4RESULTS/braker.gff3.gz" "$BR4RESULTS/braker.aa.gz"
+  gzip -cd "$BR4RESULTS/braker.gff3.gz" > "$WORKSHOPDIR/$SPECIES.braker4.$CHRNAME.gff3"
+  gzip -cd "$BR4RESULTS/braker.aa.gz" > "$WORKSHOPDIR/braker4.aa.fasta"
+)
 ```
 
-and finally convert it check it:
+Back in the species directory, set `BRAKERGTF` for the later exercises and, if a reference is available, compare their gene models:
+
 ```bash
-blat2hints.pl --nomult --in=$SPECIES.MiniProt.sorted.psl --out=$SPECIES.MiniProt.hints.gff
-wc -l $SPECIES.MiniProt.hints.gff
+cd "$WORKSHOPDIR"
+export BRAKERGTF="$WORKSHOPDIR/$SPECIES.braker4.$CHRNAME.gff3"
+mikado util stats "$BRAKERGTF" > Braker4.stats
+if [[ -s "${ANNREF:-}" ]]; then
+    mikado compare -r "$ANNREF" -p "$BRAKERGTF" -o Braker4VsRef
+fi
 ```
 
+To make the alignment-coverage table used in the [Trinity](../3.DeNovoAnnotation/DeNovoTrinity.md) and [short-read](../4.AbInitioAnnotation/1.ShortReadAnnotation.md) exercises, use the workshop Swiss-Prot FASTA and Trinity's `analyze_blastPlus_topHit_coverage.pl`:
 
-Ok, now that all the `BRAKER` inputs are prepared we are ready to execute `BRAKER`. One important step here is to check whether all environmental path are correctly set. For example `$AUGUSTUS_SCRIPTS_PATH` or `$PYTHON3_PATH`.
-You can also manually link these paths to `BRAKER` using specific flags like `--PYTHON3_PATH`.
-`BRAKER` has other useful settings now, like `--UTR` option, which allow you to predict also the UTRs, in case you're interested in them. You could also check if the analyses run with or without it produce the same results.
+```bash
+if [[ ! -s "$SWISSPROTDB.dmnd" ]]; then
+    diamond makedb --in "$SWISSPROTDB.fasta" --db "$SWISSPROTDB"
+fi
+sed '/^>/!s/[.*]$//' braker4.aa.fasta > braker4.aa.diamond.fasta
+diamond blastp --ultra-sensitive --max-target-seqs 1 --threads "$THREADS" \
+    --query braker4.aa.diamond.fasta --outfmt 6 --db "$SWISSPROTDB" \
+    --evalue 1e-5 --out braker4.aa.out.outfmt6
+analyze_blastPlus_topHit_coverage.pl \
+    braker4.aa.out.outfmt6 braker4.aa.diamond.fasta "$SWISSPROTDB.fasta"
+awk 'BEGIN { OFS="\t" } NR==1 { sub(/^#/, ""); print "Annotation",$0; next }
+     { print "BRAKER4",$0 }' braker4.aa.out.outfmt6.w_pct_hit_length \
+    > braker4.aa.out.outfmt6.w_pct_hit_length.tsv
+```
+
 
 Now run `BRAKER`:
 ```bash
